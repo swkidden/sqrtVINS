@@ -33,7 +33,12 @@
 #include <sensor_msgs/Image.h>
 #include <sensor_msgs/Imu.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "core/VioManager.h"
 #include "core/VioManagerOptions.h"
@@ -168,10 +173,7 @@ int main(int argc, char **argv) {
 
   // We going to loop through and collect a list of all messages
   // This is done so we can access arbitrary points in the bag
-  // NOTE: if we instantiate messages here, this requires the whole bag to be
-  // read NOTE: thus we just check the topic which allows us to quickly loop
-  // through the index NOTE: see this PR
-  // https://github.com/ros/ros_comm/issues/117
+  std::vector<std::pair<int64_t, int>> stamps[2];
   double max_camera_time = -1;
   std::vector<rosbag::MessageInstance> msgs;
   for (const rosbag::MessageInstance &msg : view) {
@@ -187,16 +189,15 @@ int main(int argc, char **argv) {
     }
     for (int i = 0; i < params.state_options.num_cameras; i++) {
       if (msg.getTopic() == topic_cameras.at(i)) {
-        // sensor_msgs::CompressedImage::ConstPtr img_c =
-        // msg.instantiate<sensor_msgs::CompressedImage>();
-        // sensor_msgs::Image::ConstPtr img_i =
-        // msg.instantiate<sensor_msgs::Image>(); if (img_c == nullptr && img_i
-        // == nullptr) {
-        //   PRINT_ERROR(RED "[SERIAL]: Image topic has unmatched message
-        //   types!!\n" RESET); PRINT_ERROR(RED "[SERIAL]: Supports:
-        //   sensor_msgs::Image and sensor_msgs::CompressedImage\n" RESET);
-        //   return EXIT_FAILURE;
-        // }
+        if (params.state_options.num_cameras == 2) {
+          auto image = msg.instantiate<sensor_msgs::Image>();
+          if (!image) {
+            PRINT_ERROR("[SERIAL]: Expected sensor_msgs/Image on %s\n",
+                        msg.getTopic().c_str());
+            return EXIT_FAILURE;
+          }
+          stamps[i].emplace_back(image->header.stamp.toNSec(), msgs.size());
+        }
         msgs.push_back(msg);
         max_camera_time = std::max(max_camera_time, msg.getTime().toSec());
       }
@@ -208,8 +209,31 @@ int main(int argc, char **argv) {
   //===================================================================================
   //===================================================================================
 
+  std::map<int, int> stereo_pairs;
+  if (params.state_options.num_cameras == 2) {
+    for (auto &stream : stamps)
+      std::sort(stream.begin(), stream.end());
+    const auto &left = stamps[0], &right = stamps[1];
+    size_t i = 0, j = 0;
+    constexpr int64_t tolerance_ns = 20000000;
+    while (i < left.size() && j < right.size()) {
+      const int64_t dt = left[i].first - right[j].first;
+      if (dt <= -tolerance_ns) {
+        ++i;
+      } else if (dt >= tolerance_ns) {
+        ++j;
+      } else {
+        const auto indices = std::minmax(left[i].second, right[j].second);
+        stereo_pairs.emplace(indices.first, indices.second);
+        ++i;
+        ++j;
+      }
+    }
+    PRINT_INFO("[SERIAL]: cam0=%zu cam1=%zu stereo pairs=%zu\n",
+               left.size(), right.size(), stereo_pairs.size());
+  }
+
   // Loop through our message array, and lets process them
-  std::set<int> used_index;
   for (int m = 0; m < (int)msgs.size(); m++) {
 
     // End once we reach the last time, or skip if before beginning time
@@ -219,12 +243,6 @@ int main(int argc, char **argv) {
       break;
     if (msgs.at(m).getTime() < time_init)
       continue;
-
-    // Skip messages that we have already used
-    if (used_index.find(m) != used_index.end()) {
-      used_index.erase(m);
-      continue;
-    }
 
     // IMU processing
     if (msgs.at(m).getTopic() == topic_imu) {
@@ -240,39 +258,15 @@ int main(int argc, char **argv) {
       if (msgs.at(m).getTopic() != topic_cameras.at(cam_id))
         continue;
 
-      // We have a matching camera topic here, now find the other cameras for
-      // this time For each camera, we will find the nearest timestamp (within
-      // 0.02sec) that is greater than the current If we are unable, then this
-      // message should just be skipped since it isn't a sync'ed pair!
-      std::map<int, int> camid_to_msg_index;
-      double meas_time = msgs.at(m).getTime().toSec();
-      for (int cam_idt = 0; cam_idt < params.state_options.num_cameras;
-           cam_idt++) {
-        if (cam_idt == cam_id) {
-          camid_to_msg_index.insert({cam_id, m});
+      int other = -1;
+      if (params.state_options.num_cameras == 2) {
+        const auto pair = stereo_pairs.find(m);
+        if (pair == stereo_pairs.end())
           continue;
-        }
-        int cam_idt_idx = -1;
-        for (int mt = m; mt < (int)msgs.size(); mt++) {
-          if (msgs.at(mt).getTopic() != topic_cameras.at(cam_idt))
-            continue;
-          if (std::abs(msgs.at(mt).getTime().toSec() - meas_time) < 0.02)
-            cam_idt_idx = mt;
-          break;
-        }
-        if (cam_idt_idx != -1) {
-          camid_to_msg_index.insert({cam_idt, cam_idt_idx});
-        }
+        other = pair->second;
       }
 
-      // Skip processing if we were unable to find any messages
-      if ((int)camid_to_msg_index.size() != params.state_options.num_cameras) {
-        PRINT_DEBUG(YELLOW "[SERIAL]: Unable to find stereo pair for message "
-                           "%d at %.2f into bag (will skip!)\n" RESET,
-                    m, meas_time - time_init.toSec());
-        continue;
-      }
-
+      double meas_time = msgs.at(m).getTime().toSec();
       // Check if we should initialize using the groundtruth
       Eigen::Matrix<double, 17, 1> imustate;
       if (!gt_states.empty() && !sys->initialized() &&
@@ -288,13 +282,11 @@ int main(int argc, char **argv) {
       // - time_init.toSec());
       if (params.state_options.num_cameras == 1) {
         viz->callback_monocular(
-            msgs.at(camid_to_msg_index.at(0)).instantiate<sensor_msgs::Image>(),
+            msgs.at(m).instantiate<sensor_msgs::Image>(),
             0);
       } else if (params.state_options.num_cameras == 2) {
-        auto msg0 = msgs.at(camid_to_msg_index.at(0));
-        auto msg1 = msgs.at(camid_to_msg_index.at(1));
-        used_index.insert(camid_to_msg_index.at(0)); // skip this message
-        used_index.insert(camid_to_msg_index.at(1)); // skip this message
+        const auto &msg0 = msgs.at(cam_id == 0 ? m : other);
+        const auto &msg1 = msgs.at(cam_id == 1 ? m : other);
         viz->callback_stereo(msg0.instantiate<sensor_msgs::Image>(),
                              msg1.instantiate<sensor_msgs::Image>(), 0, 1);
       } else {
